@@ -14,7 +14,6 @@ intentionally excluded — see the scope note in `README.md`.
 | 7 | Complete the bandwidth measurement sweep | §3, §14.7 |
 | 8 | Trace the ANE cache-lease lifecycle | §14.8 |
 
-Issue links get filled in once the issues exist on GitHub.
 
 ## Conventions
 
