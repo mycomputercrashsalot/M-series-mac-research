@@ -771,6 +771,252 @@ ls /var/db/KernelExtensionManagement/KernelCollections/   # real .kc
 #   bit-exactness verified in the same run
 ```
 
+## Appendix A — Kernel source walkthroughs
+
+*The three kernels that carry the headline numbers, annotated. Sources
+are verbatim from the working tree; commentary explains why each line
+is shaped that way.*
+
+### A.1 `gemm_mma4_f16` — 5.16 TFLOP/s, annotated
+
+The peak kernel: 64×32 register-blocked output tiles, fp16 tiles with
+fp32 accumulators, double-buffered prefetch, float4 staging.
+
+```metal
+kernel void gemm_mma4_f16(device const half* A [[buffer(0)]],
+                          device const half* B [[buffer(1)]],
+                          device float* C [[buffer(2)]],
+                          constant uint3& d [[buffer(3)]],
+                          uint3 g [[threadgroup_position_in_grid]],
+                          uint3 t [[thread_position_in_threadgroup]]) {
+    const uint M = d.x, N = d.y, K = d.z;
+    const uint tid = t.x;
+    const uint sgid = tid >> 5;      // simdgroup id: 16 groups of 32
+    const uint sr = sgid >> 2;       // row half (0 or 1)
+    const uint sc = sgid & 3;        // column quarter (0..3)
+
+    threadgroup half ta[2][64][32];  // 8 KiB, double-buffered A tiles
+    threadgroup half tb[2][32][32];  // 4 KiB, double-buffered B tiles
+
+    const uint row_base = g.y * 64;  // this group owns 64 rows...
+    const uint col_base = g.x * 32;  // ...and 32 columns
+
+    simdgroup_float8x8 acc0, acc1;   // TWO accumulators per simdgroup:
+    acc0 = simdgroup_float8x8(0.0f); // sr selects which 8-row half
+    acc1 = simdgroup_float8x8(0.0f); // each group-half accumulates
+
+    const uint tiles = K / 32;
+```
+
+**The register blocking.** A plain 32×32 tile gives each simdgroup one
+8×8 accumulator. Here the threadgroup computes a **64×32** output tile:
+each of the 16 simdgroups holds *two* accumulators covering rows
+`sr*16 .. sr*16+7` and `sr*16+8 .. sr*16+15` at columns `sc*8 .. sc*8+7`.
+Doubling the accumulator count per group halves the number of B-tile
+loads per output element — B is reused by both row halves — which is
+where the 1.34× over mma3 comes from.
+
+```metal
+    {
+        // First-tile staging. float4 (128-bit) transactions:
+        // threads 0..255 cooperatively load B's 32x32 = 1024 halves
+        // as 256 half4s — one transaction per thread.
+        const uint r = tid >> 3, c4 = tid & 7;
+        const half4 v = *(const device half4*)(
+            A + (size_t)(row_base + r) * K + c4 * 4);
+        ta[0][r][c4 * 4 + 0] = v.x; ta[0][r][c4 * 4 + 1] = v.y;
+        ta[0][r][c4 * 4 + 2] = v.z; ta[0][r][c4 * 4 + 3] = v.w;
+        if (tid < 256) {
+            const uint br = tid >> 3, bc4 = tid & 7;
+            const half4 w = *(const device half4*)(
+                B + (size_t)br * N + col_base + bc4 * 4);
+            tb[0][br][bc4 * 4 + 0] = w.x; tb[0][br][bc4 * 4 + 1] = w.y;
+            tb[0][br][bc4 * 4 + 2] = w.z; tb[0][br][bc4 * 4 + 3] = w.w;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint kt = 0; kt < tiles; kt++) {
+        const uint cur = kt & 1;
+        const uint nxt = cur ^ 1;
+        const uint k0 = kt * 32;
+        if (kt + 1 < tiles) {
+            // Prefetch tile kt+1 into the OTHER buffer while the MMA
+            // below consumes tile kt — load latency hides behind math.
+            // (Same float4 pattern as the first-tile staging above.)
+            ... prefetch A[row_base.., k1..k1+32] and B[k1.., col_base..] into [nxt] ...
+        }
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_half8x8 ma0, ma1, mb;
+            simdgroup_load(ma0, &ta[cur][sr * 16][kk],     (ulong)32);
+            simdgroup_load(ma1, &ta[cur][sr * 16 + 8][kk],  (ulong)32);
+            simdgroup_load(mb,  &tb[cur][kk][sc * 8],       (ulong)32);
+            // dest-first: acc = (a * b) + acc, fp16 mul, fp32 accumulate
+            simdgroup_multiply_accumulate(acc0, ma0, mb, acc0);
+            simdgroup_multiply_accumulate(acc1, ma1, mb, acc1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const size_t out_row = (size_t)(row_base + sr * 16);
+    simdgroup_store(acc0, C + out_row * N + col_base + sc * 8,       (ulong)N);
+    simdgroup_store(acc1, C + (out_row + 8) * N + col_base + sc * 8, (ulong)N);
+}
+```
+
+**The details that matter:**
+
+- `simdgroup_load`'s stride is the **row stride of the source** — here
+  32, the tile width, for both A (transposed access at `[kk]` columns)
+  and B. The 5-arg overloads that take explicit element strides do not
+  work on this stack (§7.2).
+- The MMA loop runs `kk = 0, 8, 16, 24` — four 8×8 MMA ops per
+  accumulator per K-tile. Each `simdgroup_multiply_accumulate` is one
+  hardware instruction per lane; the fp16 inputs and fp32 accumulator
+  are the hardware's native contract.
+- The barrier placement: prefetch writes into `[nxt]` while the MMA
+  reads `[cur]`, so one barrier per tile suffices — the double buffer
+  is what makes that legal.
+- Threadgroup memory: 12 KiB total (8 + 4), down from 24 KiB in the
+  fp32 variant — fp16 tiles halve it, which is also why fp16 wins even
+  beyond the 2× MAC rate: less staging traffic, better occupancy.
+- Shape constraints: M % 64 == 0, N % 32 == 0, K % 32 == 0. Route by
+  shape — mma3 wins at 1024³ (more threadgroups = more parallelism);
+  mma4 wins at M ≥ 2048 or K ≥ 4096.
+
+### A.2 `gemm2_f16` — two GEMMs, one dispatch
+
+The SwiGLU trick: gate and up projections share their A operand, so
+compute `C1 = A@B1` and `C2 = A@B2` in one launch:
+
+```metal
+kernel void gemm2_f16(device const half* A [[buffer(0)]],
+                      device const half* B1 [[buffer(1)]],
+                      device const half* B2 [[buffer(2)]],
+                      device float* C1 [[buffer(3)]],
+                      device float* C2 [[buffer(4)]],
+                      constant uint3& d [[buffer(5)]],
+                      ...) {
+    const uint M = d.x, N = d.y, K = d.z;
+    ...
+    // Column-blocks [0, N/32) go to (B1, C1), the rest to (B2, C2).
+    // The branch is UNIFORM per threadgroup (g.x decides), so the hot
+    // loop below is exactly gemm_mma3_f16's — no per-thread divergence.
+    const uint cb = g.x * 32;
+    if (cb < N) { B = B1; C = C1; col_base = cb; }
+    else        { B = B2; C = C2; col_base = cb - N; }
+    ... // body identical to gemm_mma3_f16, using B/C/col_base
+}
+```
+
+Grid is `((2N)/32, M/32)` — half the column-blocks serve each output.
+Verified **three ways**: bit-identical to two separate dispatches, and
+bit-identical to a physically stacked (K, 2N) B matrix. (The "stacked
+weights are 2× faster" readings that motivated trying this were load
+noise — medians tell the truth; gemm2's real win is one fewer dispatch
++ one fewer A-tile staging round, inside a batch.)
+
+### A.3 `silu_mul_f4` — the fusion that removed a round-trip
+
+```metal
+// fused silu(a) * b (float4) — one read of each, one write, removes
+// a full intermediate round-trip vs silu_f4 + mul_f4
+kernel void silu_mul_f4(device const float4* a [[buffer(0)]],
+                        device const float4* b [[buffer(1)]],
+                        device float4* out [[buffer(2)]],
+                        constant uint& n4 [[buffer(3)]],
+                        uint gid [[thread_position_in_grid]]) {
+    if (gid < n4) {
+        float4 v = a[gid];
+        float4 sig = v / (1.0f + exp(-v));
+        out[gid] = sig * b[gid];
+    }
+}
+```
+
+Trivial kernel, non-trivial effect: silu(gate)·up previously cost two
+kernels and an intermediate buffer round-trip through DRAM. Fused, the
+SwiGLU block went 2.41 → 1.59 ms and the whole FFN chain became **5
+jobs in one command buffer**: gemm2 → cast → silu_mul → down-gemm →
+residual. Bit-identical to the sequential path (gated with
+`np.array_equal` in the selftest — fusion that changes results is not
+optimization).
+
+### A.4 `gemm_dec_f16` — the documented negative result
+
+The skinny-M (decode) counter-design: one thread owns one output
+column with all 32 row accumulators in registers, B streamed exactly
+once, 32 FLOP/byte — the memory-optimal shape for M=32. It **lost** to
+mma3_f16 (0.75 vs 0.42 ms). Kept in the tree with the comment: the
+simdgroup MMA pipeline is what this GPU is built around. The lesson
+generalizes: before hand-rolling a "smarter" dataflow, check whether
+the hardware's native matrix instruction already amortizes what you're
+optimizing.
+
+## Appendix B — Incident reports (verbatim record)
+
+*Two GPU incidents from the optimization program. Recorded in full
+because they are the operating instructions for custom GPU work on a
+daily-driver machine: there is no per-process sandbox for GPU faults,
+so your kernels hold the whole desktop hostage.*
+
+### B.1 Incident 1 — machine force-reset (2026-09-22 21:42)
+
+**Timeline (from `/Library/Logs/DiagnosticReports/` filenames;
+contents root-only):**
+
+| time | report | meaning |
+|------|--------|---------|
+| 20:53 | `gpuEvent-Python-*.ips` | AGX driver flagged an event in our Python process — exactly when the first unbounded-value `fma_peak` stress test ran 300 s without completing |
+| 21:41 | `WindowServer_*.userspace_watchdog_timeout.spin` | display compositor hung waiting on the GPU |
+| 21:42 | `forceReset-full-*.diag` | machine force-reset |
+
+**Root causes, all addressed in code:**
+
+1. **A `+ 1 << 18` operator-precedence bug built a 9.1 TiB arena**
+   (`nb(B,D)*4 + ... + 1 << 18` shifts the whole sum). macOS mmap
+   overcommit accepted it silently and `newBufferWithBytesNoCopy`
+   handed the GPU a 9 TiB virtual range. Fix: parentheses, plus a hard
+   64 GiB `MAX_SIZE` cap in the arena classes (`ValueError`, with an
+   explicit `allow_oversize=True` escape hatch).
+2. **Unbounded stress-kernel values** — `fma_peak` computed
+   `a = a*b + a` with `b = 1.0000001`, which *doubles* `a` every
+   iteration → `inf` after ~1024 iterations, while another session
+   concurrently hammered the GPU. Rule: stress/synthetic kernels must
+   keep values bounded by construction; never ship one that can
+   produce inf/NaN.
+3. **`const_buffer` churn** — every call created a fresh 16 KiB mmap +
+   no-copy MTLBuffer; timing loops left thousands of live driver
+   objects. Fix: content-addressed cache on the Device, bounded at 256.
+4. **WindowServer shares the GPU.** A wedged AGX stack takes the whole
+   machine down via watchdog force-reset. Operational rules: check the
+   bench gate before any GPU run; never run concurrent heavy GPU
+   sessions; if a dispatch hangs (`waitUntilCompleted` not returning
+   within seconds for small kernels), STOP — do not submit more work.
+
+### B.2 Incident 2 — WindowServer watchdog, no reboot (2026-09-23 08:46)
+
+WindowServer hit a userspace watchdog timeout ~100 s after a
+decode_step timing loop, while a concurrent session's VM held 402% CPU
+(loadavg 16). The machine stayed up; the display server restarted.
+
+**Cause:** total system saturation — our GPU submissions plus the
+concurrent load starved the compositor of CPU/GPU time.
+`MTLCommandBufferPriority` is not exposed by this PyObjC build, so the
+protections are behavioral:
+
+- **`compute_hub.gpu_admission()` — HARD gate**: GPU work is REFUSED
+  (exit 2) when loadavg1 > 4, loadavg15 > 8, or any process holds
+  > 200% CPU. Enforced at the entry of every bench/compare/stream
+  entry point; `GPU_FORCE=1` is the owner override.
+- **`yield_to_interactive()`**: benchmark processes drop themselves to
+  QoS UTILITY, so WindowServer (USER_INTERACTIVE) always wins CPU
+  scheduling.
+- **In-loop throttling**: stability loops re-check the admission gate
+  every 25–50 iterations and pause 10 s when the system degrades
+  mid-run.
+
+
 ---
 
 *Sources: live probes of this machine (MacBook Pro, M5 Pro, Mac17,9,
