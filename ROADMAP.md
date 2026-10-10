@@ -1,6 +1,6 @@
 # Roadmap
 
-Open problems from `MANUAL.md` §14, tracked as issues. Numbering matches
+Open problems from `MANUAL.md` §14. Numbering matches
 the manual's own list; item 3 (VirtIO no-entitlement ANE access) is
 intentionally excluded — see the scope note in `README.md`.
 
