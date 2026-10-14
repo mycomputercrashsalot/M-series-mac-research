@@ -588,17 +588,43 @@ At larger blocks (H=3072, I=8192) the ANE pulls further ahead
 (1.25 ms vs 4.00 ms custom GPU). The ANE is the FFN engine at model
 block shapes — 2× Apple's own GPU path, 24× the old MPS kernel.
 
-### 9.5 What is blocked, and the honest remaining routes
+### 9.5 The ANE direct-drive state — captured end to end
 
-Blocked on a stock system [VERIFIED empirically]: direct H11ANEIn
-submission (entitlement is launchd-granted to aned/aneuserd only — a
-correct ctypes open attempt returns `kIOReturnNotPrivileged`), CSNE
-wire access, register-level anything. Live XPC to aned works (proven
-round-trip) but stops at the same wall. The remaining routes, in
-order of promise: **Espresso** (the placement engine below CoreML —
-decoded as the next analysis target), the **VM paravirtualization
-route** (§5.6 — host side is not entitlement-gated), and full firmware
-disassembly (§14).
+Update (2026-10-14, doc 103 of the working notes): the un-entitled
+client-side call chain to the ANE is **captured and verified** —
+`ANEServicesDeviceOpen` (usage type 1) succeeds from a plain process,
+followed by `ANEServicesProgramProcessRequestDirect` for each predict
+and `ANEServicesDeviceClose`. Every argument field is verified against
+the live unified log, field by field, across two runs (usage type,
+programHandle, the 127-deep queue, the per-process token, the whole
+0x60-byte param struct).
+
+The architecture that falls out of the capture — and it reframes
+everything:
+
+* **The client never touches program management.** Eleven breakpoints
+  on every ANEServices entry point across two full predict runs: zero
+  hits on ProgramCreate / ProgramPrepare / ProgramCreateNewInstance /
+  ProgramInputsReady from the client side. Those run inside `aned`
+  (entitled, usage type 2), which loads the compiled model and mints a
+  **programHandle** in its XPC `loadModel` reply.
+* The client's open therefore **requires a live programHandle minted by
+  aned**. Replicating the open from scratch (raw ctypes) is not a
+  matter of getting the arg fields right — it is architecturally
+  insufficient without an aned-side program load.
+* The practical consequence: the CoreML/Espresso route is not just the
+  sanctioned path, it is the load-bearing one — Espresso
+  (`AneInferenceOperationImpl`) drives the whole chain
+  (`_ANEDaemonConnection loadModel` → XPC → aned program load →
+  `_ANEClient doLoadModel` → open/process/close). A custom kernel still
+  needs its program compiled, loaded, and prepared *somewhere*, and
+  that machinery is aned-side.
+
+What this unlocks: full client-side visibility of the ABI (selector
+chain, param structs, queue depths, the COND object), a complete
+trace rig, and a precise statement of the remaining gap — the aned-side
+program-load path (the 23-selector IOKit table of §5.3) is the last
+entitled territory between here and a custom Zin program executing.
 
 ## 10. Hybrid serving architecture
 
@@ -708,8 +734,12 @@ generalize to every modern Apple platform.
    protocol is fully specified (§5.6); the host side is not
    entitlement-gated. The most promising no-entitlement path to
    custom ANE work.
-4. **Espresso** — the placement engine beneath CoreML. Decoded as the
-   next target after the aned XPC route closed.
+4. **Espresso — largely decoded (doc 103).** The full un-entitled
+   client chain (Espresso → _ANEDaemonConnection XPC → aned →
+   programHandle → ANEServicesDeviceOpen/ProcessRequestDirect) is
+   captured and cross-verified. What remains: driving aned's program
+   load directly (the 23-selector path of §5.3) to submit a custom
+   Zin program without a CoreML model.
 5. **A real GPU profiler** — `AGXGPURawCounterBundle` is located but
    unread. First hardware-level Apple-Silicon GPU profiler outside
    Apple.
