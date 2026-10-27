@@ -4,7 +4,7 @@ Open problems from `MANUAL.md` §14. Numbering matches
 the manual's own list; item 3 (VirtIO no-entitlement ANE access) is
 intentionally excluded — see the scope note in `README.md`.
 
-| # | Issue | Manual ref |
+| # | Item | Manual ref |
 |---|---|---|
 | 1 | Disassemble the h17 ANE firmware (`hyperion_j71y`) | §5.5, §14.1 |
 | 2 | Decode the 0x948-byte `ProgramSendRequest` struct | §5.3, §14.2 |
@@ -17,8 +17,7 @@ intentionally excluded — see the scope note in `README.md`.
 
 ## Conventions
 
-- Every issue should carry forward the manual's confidence-tag discipline:
-  new findings get tagged [VERIFIED]/[MEASURED]/[ESTIMATE]/[BELIEF], same
-  as the manual.
-- A closed issue means the finding made it back into `MANUAL.md`, not just
-  that work happened.
+- New findings carry the manual's confidence-tag discipline:
+  [VERIFIED]/[MEASURED]/[ESTIMATE]/[BELIEF], same as the manual.
+- An item counts as closed when the finding makes it back into
+  `MANUAL.md`, not just when work happened.

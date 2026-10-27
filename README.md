@@ -10,7 +10,7 @@ machine — other M5-series parts and other macOS versions may differ.
 ## Contents
 
 - [`MANUAL.md`](MANUAL.md) — the full research/optimization manual, as written.
-- [`ROADMAP.md`](ROADMAP.md) — open problems, tracked as issues.
+- [`ROADMAP.md`](ROADMAP.md) — open problems.
 
 ## Confidence tags
 
@@ -36,4 +36,4 @@ decoding, a counter-based profiler, ISA feature use. That one item is
 different in kind: it's a way to route around an access control Apple put
 there on purpose (the manual's own words: "the exclave boundary exists so
 a compromised kernel cannot forge ANE work"). It stays documented in
-`MANUAL.md` for completeness. It's not on `ROADMAP.md` and has no issue.
+`MANUAL.md` for completeness. It's not on `ROADMAP.md`.
